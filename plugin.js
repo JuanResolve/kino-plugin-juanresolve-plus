@@ -88,8 +88,13 @@ async function askWorker(arg) {
 }
 
 // --------------------------- Política (§17) ---------------------------
-// Sin clave pública publicada todavía no hay política verificada: se usa el
-// cupo de prueba. La lista de permitidos NUNCA vive en este archivo.
+// La lista de permitidos vive en el Worker, firmada. Aquí solo la clave pública.
+
+const POLICY_KEYS = {
+  k2: { kty: "OKP", crv: "Ed25519", x: "dVhw5FpsK823zsHTyG4j8OR-aunUipfkQr4jkaO9XlA" }
+};
+
+let policyMemo = null;
 
 async function callerRepo(ctx) {
   try {
@@ -101,15 +106,68 @@ async function callerRepo(ctx) {
   }
 }
 
-function trialAllowed() {
+function verifyEnvelope(env) {
+  try {
+    const jwk = POLICY_KEYS[env.kid];
+    if (!jwk || !jwk.x || !env.sig || typeof env.policy !== "string") return false;
+    const key = kino.crypto.importKey({ format: "jwk", key: jwk });
+    return kino.crypto.verify({ key: key, data: env.policy, signature: env.sig }) === true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function readSavedPolicy() {
+  try {
+    const raw = kino.storage.get("jp.policy");
+    if (!raw) return null;
+    const env = JSON.parse(raw);
+    return verifyEnvelope(env) ? env : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function getPolicy() {
+  const now = Math.floor(Date.now() / 1000);
+  if (policyMemo && Date.now() - policyMemo.at < 5 * 60 * 1000) return policyMemo.policy;
+  const saved = readSavedPolicy();
+  const savedPolicy = saved ? (function () { try { return JSON.parse(saved.policy); } catch (e) { return null; } })() : null;
+  if (savedPolicy && savedPolicy.exp > now) {
+    const at = Number(kino.storage.get("jp.policy.at")) || 0;
+    if (at && Date.now() - at < 6 * 60 * 60 * 1000) {
+      policyMemo = { at: Date.now(), policy: savedPolicy };
+      return savedPolicy;
+    }
+  }
+  try {
+    const r = await kino.fetch(POLICY_URL, { timeoutMs: 3000 });
+    if (r && r.ok) {
+      const env = r.json;
+      const p = verifyEnvelope(env) ? JSON.parse(env.policy) : null;
+      const newer = p && (!savedPolicy || p.v > savedPolicy.v);
+      if (newer && p.exp > now) {
+        kino.storage.set("jp.policy", JSON.stringify(env));
+        kino.storage.set("jp.policy.at", String(Date.now()));
+        policyMemo = { at: Date.now(), policy: p };
+        return p;
+      }
+    }
+  } catch (e) { /* sin red: se sigue con la caché */ }
+  if (savedPolicy && savedPolicy.exp + 30 * 86400 > now) return savedPolicy;
+  return null;
+}
+
+function trialAllowed(repo) {
   try {
     const day = new Date().toISOString().slice(0, 10);
-    let d = kino.storage.get(TRIAL_DAY);
-    let n = Number(kino.storage.get(TRIAL_N)) || 0;
-    if (d !== day) { d = day; n = 0; }
-    if (n >= TRIAL_MAX) return false;
-    kino.storage.set(TRIAL_DAY, day);
-    kino.storage.set(TRIAL_N, String(n + 1));
+    const key = "jp.trial." + (repo || "anon");
+    let t = { day: day, n: 0 };
+    try { const raw = kino.storage.get(key); if (raw) t = JSON.parse(raw) || t; } catch (e) {}
+    if (t.day !== day) t = { day: day, n: 0 };
+    if (t.n >= TRIAL_MAX) return false;
+    t.n += 1;
+    kino.storage.set(key, JSON.stringify(t));
     return true;
   } catch (e) {
     return true;
@@ -118,9 +176,11 @@ function trialAllowed() {
 
 async function allowed(ctx, call) {
   const repo = await callerRepo(ctx);
-  if (!repo) return trialAllowed();
-  // Modo prueba por repo: 50 llamadas al día. La política firmada manda cuando exista.
-  return trialAllowed();
+  const policy = await getPolicy();
+  if (!policy) return trialAllowed(repo);
+  if ((policy.deny || []).indexOf(repo) >= 0) return false;
+  const row = (policy.consumers || []).find(function (x) { return x.repo === repo; });
+  return !!(row && (row.calls || []).indexOf(call) >= 0);
 }
 
 // --------------------------- Puerta ---------------------------
