@@ -6,6 +6,42 @@ const VERSION = "1.0.0";
 const API = "https://juanresolve.juandiscordrpc.workers.dev";
 const REPO = "JuanResolve/kino-plugin-juanresolve-plus";
 const ULTRA_URL = "https://github.com/JuanResolve/kino-plugin-juanresolve-plus/releases/tag/ultra-v1.1.0";
+const ULTRA_APK_FALLBACK = "https://github.com/JuanResolve/kino-plugin-juanresolve-plus/releases/download/ultra-v1.1.0/juanresolve-ultra.apk";
+let _ultraApkUrl = "";
+let _ultraFetchedAt = 0;
+async function fetchUltraApkUrl() {
+  const now = Date.now();
+  if (_ultraApkUrl && now - _ultraFetchedAt < 300000) return _ultraApkUrl;
+  try {
+    const r = await kino.fetch("https://api.github.com/repos/" + REPO + "/releases", { timeoutMs: 6000 });
+    if (r && r.ok) {
+      const releases = await r.json();
+      if (Array.isArray(releases)) {
+        let latest = null;
+        for (let i = 0; i < releases.length; i += 1) {
+          const tag = String((releases[i] && releases[i].tag_name) || "");
+          const m = tag.match(/^ultra-v(.+)$/);
+          if (m && (!latest || m[1] > latest.ver)) latest = { ver: m[1], tag: tag };
+        }
+        if (latest) {
+          const r2 = await kino.fetch("https://api.github.com/repos/" + REPO + "/releases/tags/" + latest.tag, { timeoutMs: 6000 });
+          if (r2 && r2.ok) {
+            const rel = await r2.json();
+            if (rel && Array.isArray(rel.assets)) {
+              for (let i = 0; i < rel.assets.length; i += 1) {
+                const n = String((rel.assets[i] && rel.assets[i].name) || "");
+                if (n.slice(-4).toLowerCase() === ".apk") { _ultraApkUrl = rel.assets[i].browser_download_url; _ultraFetchedAt = now; return _ultraApkUrl; }
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch (e) { /* ignorar */ }
+  if (!_ultraApkUrl) _ultraApkUrl = ULTRA_APK_FALLBACK;
+  _ultraFetchedAt = now;
+  return _ultraApkUrl;
+}
 const POLICY_URL = API + "/v1/policy";
 const CACHE_KEY = "jp.cache";
 const READY_KEY = "jp.ready";
@@ -249,6 +285,7 @@ export async function setupRun(arg) {
 // --------------------------- Pantalla ---------------------------
 
 export async function screen() {
+  const ultraUrl = await fetchUltraApkUrl();
   const on = contribution();
   const kids = [
     { type: "Text", key: "jp_title", text: "JuanResolve Plus", style: "h1", textAlign: "center" },
@@ -285,7 +322,7 @@ export async function screen() {
     {
       type: "Button", variant: "secondary", key: "jp_ultra",
       labelText: "Instalar Ultra", labelEn: "Install Ultra",
-      onPressed: { go: { url: { href: ULTRA_URL } } }
+      onPressed: { go: { url: { href: ultraUrl } } }
     }
   ];
   return {
