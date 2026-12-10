@@ -1,0 +1,6 @@
+node_modules/
+*.pem
+.DS_Store
+.kino-storage.json
+.kino-cookies.json
+.kino-shared.json

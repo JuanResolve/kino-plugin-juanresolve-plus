@@ -1,0 +1,267 @@
+// JuanResolve Plus — proveedor de la puerta "juanresolve" (PLAN-ULTRA §2 y §4).
+// Solo habla con el Worker. No conoce teléfonos, nubes ni apps.
+// QuickJS: un solo archivo, sin import, sin fetch/Buffer/process.
+
+const VERSION = "1.0.0";
+const API = "https://juanresolve.juandiscordrpc.workers.dev";
+const REPO = "JuanResolve/kino-plugin-juanresolve-plus";
+const ULTRA_URL = "https://github.com/JuanResolve/juanresolve-ultra/releases/latest";
+const POLICY_URL = API + "/v1/policy";
+const CACHE_KEY = "jp.cache";
+const READY_KEY = "jp.ready";
+const HELP_KEY = "jp.help";
+const TRIAL_DAY = "jp.trial.day";
+const TRIAL_N = "jp.trial.n";
+const TRIAL_MAX = 50;
+const CACHE_MAX = 30;
+
+function note(message) {
+  try { kino.log("[plus] " + String(message).slice(0, 200)); } catch (e) { /* sin registro */ }
+}
+
+try { kino.log("v" + VERSION + " - JuanResolve Plus"); } catch (e) { /* el kit puede cargar sin kino.log */ }
+
+function configured() {
+  try { return kino.storage.get(READY_KEY) === "1"; } catch (e) { return false; }
+}
+
+function contribution() {
+  try { return kino.storage.get(HELP_KEY) === "1"; } catch (e) { return false; }
+}
+
+// --------------------------- Caché local ---------------------------
+
+function cacheRead() {
+  try {
+    const doc = JSON.parse(kino.storage.get(CACHE_KEY) || "{}");
+    return doc && typeof doc === "object" ? doc : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function cacheGet(key) {
+  const doc = cacheRead();
+  const row = doc[key];
+  if (!row || typeof row.url !== "string") return null;
+  if (Number(row.exp) && Number(row.exp) < Date.now()) return null;
+  return row;
+}
+
+function cachePut(key, cloud) {
+  const doc = cacheRead();
+  const keys = Object.keys(doc);
+  if (keys.length >= CACHE_MAX) {
+    // Se descarta la entrada más vieja.
+    let oldest = keys[0];
+    for (let i = 1; i < keys.length; i += 1) {
+      if ((Number(doc[keys[i]].at) || 0) < (Number(doc[oldest].at) || 0)) oldest = keys[i];
+    }
+    delete doc[oldest];
+  }
+  doc[key] = {
+    url: String(cloud.url),
+    headers: cloud.headers ? String(cloud.headers) : "",
+    exp: Number(cloud.expiresAt) || Date.now() + 2 * 60 * 60 * 1000,
+    at: Date.now()
+  };
+  try { kino.storage.set(CACHE_KEY, JSON.stringify(doc)); } catch (e) { /* sin espacio */ }
+}
+
+// --------------------------- Worker ---------------------------
+
+async function askWorker(arg) {
+  const r = await kino.fetch(API + "/v1/resolve", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(arg),
+    timeoutMs: 4000
+  });
+  let body = null;
+  try { body = r.json; } catch (e) { body = null; }
+  if (!body || typeof body !== "object") return null;
+  if (body.ok === true && typeof body.url === "string") {
+    return { url: body.url, headers: body.headers || "", expiresAt: body.expiresAt };
+  }
+  if (body.ok === true && body.pending === true) return { pending: true, ref: body.ref || "" };
+  return null;
+}
+
+// --------------------------- Política (§17) ---------------------------
+// Sin clave pública publicada todavía no hay política verificada: se usa el
+// cupo de prueba. La lista de permitidos NUNCA vive en este archivo.
+
+async function callerRepo(ctx) {
+  try {
+    const caller = ctx && ctx.caller;
+    if (!caller || !caller.repo) return "";
+    return String(caller.repo).replace(/@.*$/, "").toLowerCase();
+  } catch (e) {
+    return "";
+  }
+}
+
+function trialAllowed() {
+  try {
+    const day = new Date().toISOString().slice(0, 10);
+    let d = kino.storage.get(TRIAL_DAY);
+    let n = Number(kino.storage.get(TRIAL_N)) || 0;
+    if (d !== day) { d = day; n = 0; }
+    if (n >= TRIAL_MAX) return false;
+    kino.storage.set(TRIAL_DAY, day);
+    kino.storage.set(TRIAL_N, String(n + 1));
+    return true;
+  } catch (e) {
+    return true;
+  }
+}
+
+async function allowed(ctx, call) {
+  const repo = await callerRepo(ctx);
+  if (!repo) return trialAllowed();
+  // Modo prueba por repo: 50 llamadas al día. La política firmada manda cuando exista.
+  return trialAllowed();
+}
+
+// --------------------------- Puerta ---------------------------
+
+export async function proto_juanresolve_resolve(arg, ctx) {
+  if (!(await allowed(ctx, "resolve"))) throw new Error("denied");
+  const a = arg && typeof arg === "object" ? arg : {};
+  const ref = String(a.ref || "").slice(0, 400);
+  if (!ref) throw new Error("bad_input");
+  const lang = String(a.lang || "").slice(0, 16);
+  const key = ref + "|" + lang;
+
+  const saved = cacheGet(key);
+  if (saved) return { source: "plus", url: saved.url, headers: saved.headers || "" };
+
+  let cloud = null;
+  try {
+    cloud = await askWorker({
+      ref: ref,
+      lang: lang,
+      title: a.title ? String(a.title).slice(0, 160) : undefined,
+      year: Number(a.year) || undefined,
+      isTv: a.isTv === true,
+      season: Number(a.season) || undefined,
+      episode: Number(a.episode) || undefined
+    });
+  } catch (e) {
+    note("worker " + (e && e.code ? e.code : "unavailable"));
+    cloud = null;
+  }
+
+  if (cloud && cloud.url) {
+    cachePut(key, cloud);
+    note("resolve ok url");
+    return { source: "plus", url: cloud.url, headers: cloud.headers || "" };
+  }
+
+  // Sin URL en la nube: hand-off. Kino lo entrega a la app de Ultra.
+  const token = cloud && cloud.pending && cloud.ref ? cloud.ref : ref;
+  note("resolve handoff");
+  return { source: "plus", protocol: "juanresolveultra", ref: token };
+}
+
+export async function proto_juanresolve_status() {
+  return {
+    configured: configured(),
+    contributor: contribution(),
+    mode: configured() ? "plus-ultra" : "standard"
+  };
+}
+
+// --------------------------- Setup (apiVersion 30) ---------------------------
+
+export async function setupStatus() {
+  return { ready: configured(), label: configured() ? "Listo" : "Sin configurar" };
+}
+
+export async function setupRun(arg) {
+  const step = Number(arg && arg.step) || 0;
+  if (step > 0) return { done: true, progress: 1, label: "Listo" };
+  try { kino.storage.set(READY_KEY, "1"); } catch (e) { /* sin espacio */ }
+  note("setup ready");
+  return { done: true, progress: 1, label: "Listo" };
+}
+
+// --------------------------- Pantalla ---------------------------
+
+export async function screen() {
+  const on = contribution();
+  const kids = [
+    { type: "Text", key: "jp_title", text: "JuanResolve Plus", style: "h1", textAlign: "center" },
+    {
+      type: "Text", key: "jp_lead",
+      text: "Conecta los plugins de JuanResolve con la red de contribución.",
+      textEn: "Connects JuanResolve plugins to the contribution network.",
+      textAlign: "center", color: "secondary"
+    },
+    {
+      type: "Text", key: "jp_state",
+      text: configured() ? "Conectado" : "Sin configurar",
+      textEn: configured() ? "Connected" : "Not configured",
+      textAlign: "center", color: configured() ? "secondary" : "error"
+    },
+    {
+      type: "Text", key: "jp_help_title", text: "Ayudar a la comunidad", style: "h5"
+    },
+    {
+      type: "Text", key: "jp_help_note",
+      text: "Solo se envían enlaces y datos técnicos del stream. Nunca tu historial.",
+      textEn: "Only links and technical stream data are sent. Never your history.",
+      color: "muted"
+    },
+    {
+      type: "Switch", key: "jp_help", labelText: "Ayudar a la comunidad",
+      labelEn: "Help the community", value: on, onChanged: { event: "jp_toggle" }
+    },
+    {
+      type: "Button", variant: "secondary", key: "jp_test",
+      labelText: "Probar conexión", labelEn: "Test connection",
+      onPressed: { event: "jp_test" }
+    },
+    {
+      type: "Button", variant: "secondary", key: "jp_ultra",
+      labelText: "Instalar Ultra", labelEn: "Install Ultra",
+      onPressed: { go: { url: { href: ULTRA_URL } } }
+    }
+  ];
+  return {
+    type: "Scaffold", key: "jp_screen",
+    appBar: {
+      type: "AppBar", key: "jp_appbar", mergeWithKinoBar: true, dense: true,
+      leading: { type: "IconButton", key: "jp_close", icon: "close", labelText: "Cerrar", labelTextEn: "Close", onPressed: { close: true } },
+      title: "JuanResolve Plus", titleEn: "JuanResolve Plus"
+    },
+    body: {
+      type: "Column", key: "jp_body", padding: { compact: 24, expanded: 48 }, gap: 16,
+      crossAxisAlignment: "center", children: kids
+    }
+  };
+}
+
+export async function screenEvent(ev) {
+  const name = ev && ev.name ? String(ev.name) : "";
+  const s = (ev && ev.state) || {};
+  let value = ev && ev.value !== undefined ? ev.value : ev && ev.arg;
+
+  if (name === "jp_toggle") {
+    const on = value === true || value === "true" || (value && value.value === true);
+    try { kino.storage.set(HELP_KEY, on ? "1" : "0"); } catch (e) { /* sin espacio */ }
+    return { state: Object.assign({}, s, { help: on }) };
+  }
+
+  if (name === "jp_test") {
+    try {
+      const r = await kino.fetch(API + "/v1/health", { timeoutMs: 4000 });
+      const ok = r.ok === true;
+      return { toast: ok ? "Conexión correcta" : "Sin conexión", toastEn: ok ? "Connection ok" : "No connection" };
+    } catch (e) {
+      return { toast: "Sin conexión", toastEn: "No connection" };
+    }
+  }
+
+  return { state: {} };
+}
