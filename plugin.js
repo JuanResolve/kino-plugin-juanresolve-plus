@@ -5,7 +5,7 @@
 const VERSION = "1.0.0";
 const API = "https://juanresolve.juandiscordrpc.workers.dev";
 const REPO = "JuanResolve/kino-plugin-juanresolve-plus";
-const ULTRA_URL = "https://github.com/JuanResolve/juanresolve-ultra/releases/latest";
+const ULTRA_URL = "https://github.com/JuanResolve/kino-plugin-juanresolve-plus/releases/tag/ultra-v1.0.0";
 const POLICY_URL = API + "/v1/policy";
 const CACHE_KEY = "jp.cache";
 const READY_KEY = "jp.ready";
